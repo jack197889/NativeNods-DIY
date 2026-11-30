@@ -130,11 +130,7 @@ SOURCE_URLS = [
     # ── 2026-10 新增：多源聚合 + 真实测活（日更或更快）──
     "https://raw.githubusercontent.com/Mahdi0024/ProxyCollector/master/sub/proxies.txt",   # sing-box 测活，24h
     "https://raw.githubusercontent.com/ishalumi/proxy-node-collector/main/output/nodes_base64.txt",  # 聚合15个仓库，6h
-    # ── v3 新增 (2026-11-15 实测增量验证)：FastNodes 按国家分仓，与基准池重复率仅约一成 ──
-    "https://raw.githubusercontent.com/rtwo2/FastNodes/main/sub/countries/US.txt",
-    "https://raw.githubusercontent.com/rtwo2/FastNodes/main/sub/countries/NL.txt",
-    "https://raw.githubusercontent.com/rtwo2/FastNodes/main/sub/countries/AU.txt",
-    "https://raw.githubusercontent.com/rtwo2/FastNodes/main/sub/countries/JP.txt",
+    # ── FastNodes 国家分片已于 2026-11-30 移除：仓库改版，sub/countries 全部 404 ──
     "https://radarhub.top/v2ray.txt",   # 节点雷达固定版 (每6小时实测刷新)
     "https://raw.githubusercontent.com/TelegaVPN/free-vpn-keys/main/sub/base64/all.txt",  # 量小，但节点自带 gemini_ok/tiktok_ok 平台标签，可作交叉参考
 ]
@@ -143,13 +139,11 @@ SOURCE_URLS = [
 # 说明：源里的国家标签只是第三方按 IP 归属地打的，是否原生/家宽仍由下方流程自行判定。
 _AU1 = "https://raw.githubusercontent.com/Au1rxx/free-vpn-subscriptions/main/output/by-country/v2ray-base64-"
 _SOLI = "https://raw.githubusercontent.com/SoliSpirit/v2ray-configs/main/Countries/"
-_FN = "https://raw.githubusercontent.com/rtwo2/FastNodes/main/sub/countries/"
 PRIORITY_SOURCE_URLS = {
     _AU1 + "JP.txt", _AU1 + "NL.txt", _AU1 + "TW.txt", _AU1 + "AU.txt",   # 已有，每小时更新并经 sing-box 验证
     # SoliSpirit 分国（Netherlands.txt 404，仅用 The_Netherlands.txt）
     _SOLI + "Japan.txt", _SOLI + "The_Netherlands.txt",
     _SOLI + "Taiwan.txt", _SOLI + "Australia.txt",
-    _FN + "US.txt", _FN + "NL.txt", _FN + "AU.txt", _FN + "JP.txt",   # v3: FastNodes 目标国家分仓
 }
 SOURCE_URLS.extend(sorted(u for u in PRIORITY_SOURCE_URLS if u not in SOURCE_URLS))
 
