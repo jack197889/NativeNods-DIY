@@ -48,14 +48,7 @@ https://raw.githubusercontent.com/iboxz/free-v2ray-collector/main/main/mix.txt
 https://raw.githubusercontent.com/morpheusadam/v2ray-config/main/subs/bundles/best.txt
 
 # ── 第 4 批轮换（2026-11-23 侦察：专补 SG/CA/DE/GB/FR + 新聚合）──
-# FastNodes 未用国家分片：仓库每日自动更新（2026-11-23 仍在更），
-# SG 997 条/563 地址、与现池重合仅 18%——补 856668 冻结后 SG 的最大缺口；
-# CA/DE/GB/FR 四片合计约 2000 个新地址
-https://raw.githubusercontent.com/rtwo2/FastNodes/main/sub/countries/SG.txt
-https://raw.githubusercontent.com/rtwo2/FastNodes/main/sub/countries/CA.txt
-https://raw.githubusercontent.com/rtwo2/FastNodes/main/sub/countries/DE.txt
-https://raw.githubusercontent.com/rtwo2/FastNodes/main/sub/countries/GB.txt
-https://raw.githubusercontent.com/rtwo2/FastNodes/main/sub/countries/FR.txt
+# FastNodes 国家分片（SG/CA/DE/GB/FR）已于 2026-11-30 移除：仓库改版，sub/countries 全部 404
 # Barabama/FreeNodes：每日爬取大聚合，JP 86 / SG 103（备注口径），新增地址约 313 个
 https://raw.githubusercontent.com/Barabama/FreeNodes/main/nodes/nodev2ray.txt
 # ShatakVPN/ConfigForge：720 条、日更多次，约 52 个新地址（无国家标签，靠下游筛选）
@@ -64,3 +57,9 @@ https://raw.githubusercontent.com/ShatakVPN/ConfigForge-V2Ray/main/configs/all.t
 # ── 第 5 批（2026-11-23，从 hezhanleiok/freesub 内置清单挖出）──
 # 10ium/telegram-configs-collector 的 tls 分片：2407 条/2030 地址，约 1404 个新地址（69%），仓库日更；无国家标签，靠下游筛选
 https://raw.githubusercontent.com/10ium/telegram-configs-collector/main/security/tls
+
+# ── 第 6 批（2026-11-30 侦察：FreeNodePanel v1.5.0 内置源中挑选）──
+# freenode.biz featured 精选接口：58 条（vless+hy2），38 个地址相对现池 100% 新
+https://freenode.biz/api/featured?format=nsubscribe
+# ALIILAPRO/v2rayNG-Config：5128 条、2995 个地址，848 个新地址（28%）；vmess 占九成，水量补充
+https://raw.githubusercontent.com/ALIILAPRO/v2rayNG-Config/main/sub.txt
