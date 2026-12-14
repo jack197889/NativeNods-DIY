@@ -1664,7 +1664,7 @@ def run_liveness_test(candidates: list):
             results = [r for r in results if r.get("exit_ip")]
             bump("no_exit_ip", len(no_exit))
             print(f"[*] 取不到出口 IP 的节点已淘汰: {len(no_exit)} 个，剩余 {len(results)}")
-    return results
+    return results, failed
 
 
 # ══════════════════════════════════════════════════════════════════
@@ -3486,7 +3486,6 @@ def print_diagnostics():
         print("[!] sing-box 启动失败原因 Top5 (若数量很大，多半是内核版本与配置字段不兼容):")
         for msg, n in START_ERRORS.most_common(5):
             print(f"    {n:>5} × {msg}")
-    return results, failed
 
 
 def main():
