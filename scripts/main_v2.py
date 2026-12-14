@@ -1294,8 +1294,10 @@ def fetch_raw_nodes() -> list:
 
 def build_candidates(raw_list: list) -> list:
     seen, items = set(), []
-    # 专属源节点排在前面：同一节点多源重复时，保留其「优先」标记
-    for uri in sorted(raw_list, key=lambda u: u not in PRIORITY_URIS):
+    # 专属源 + 私有源节点排在前面：同一节点多源重复时，保留其「优先」标记。
+    # v3.10.1（用户 2026-12-14 定）：私有源（ET2）标优先，候选超上限随机
+    # 截取时不被截掉——自家源不参与随机抽样淘汰。
+    for uri in sorted(raw_list, key=lambda u: u not in PRIORITY_URIS and u not in PRIVATE_URIS):
         parsed = parse_node_uri(uri)
         if not parsed:
             bump("parse_fail")
@@ -1310,7 +1312,7 @@ def build_candidates(raw_list: list) -> list:
             continue
         seen.add(key)
         items.append({"raw": uri, "outbound": outbound, "server": server, "port": port, "proto": proto,
-                      "priority": uri in PRIORITY_URIS})
+                      "priority": uri in PRIORITY_URIS or uri in PRIVATE_URIS})
     print(f"[*] 解析成功 {len(items)} | 解析失败/不支持 {STATS['parse_fail']} | 重复 {STATS['duplicate']}")
     return items
 
