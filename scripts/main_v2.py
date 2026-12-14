@@ -40,14 +40,18 @@
                                   只过连通/纯净/速度三关，单独成 private_direct
                                   池随产出同步私库，永不加前置、永不进公开池
   PRIVATE_COUNTRY_CAPS            v3.10 私有池按国家限额（默认 "JP:8,KR:5"，
-                                  其余国家不限；速度优先选优、纯净度只作 ≤35 门槛，超额降备选）
+                                  其余国家不限；超额降备选。v3.11 选优：家宽优先 →
+                                  纯净度分档（≤10/≤20/≤35）→ VPN Gate 线路速度
+                                  （会话数折扣）→ GH 测速 → 延迟）
 """
 
 from __future__ import annotations
 
 import base64
 import collections
+import csv
 import html
+import io
 import ipaddress
 import json
 import os
@@ -234,8 +238,12 @@ OTHER_MAX_PER_COUNTRY = _env_int("OTHER_MAX_PER_COUNTRY", 5)    # 其他国家�
 OTHER_MAX_TOTAL = _env_int("OTHER_MAX_TOTAL", 50)               # 其他国家档：送测总数上限（护栏，防测速阶段膨胀）
 
 # v3.10（用户 2026-12-14 定）：私有源（ET2 日韩家宽等）按实测出口国家限额——
-# 日本最多 8、韩国最多 5（速度优先选优，纯净度只作 ≤35 门槛），其余国家不限
-# （美/加/荷等稀缺国家本身就少，一个不丢）。格式 "JP:8,KR:5"，空字符串=不限。
+# 日本最多 8、韩国最多 5，其余国家不限（美/加/荷等稀缺国家本身就少，
+# 一个不丢）。格式 "JP:8,KR:5"，空字符串=不限。
+# v3.11（用户 2026-12-14 定）：选优改混合版——GH 测速经 CF 美国机房绕行、
+# 系统性失真，不再作首要排序；家宽优先 → 纯净度分档 → VPN Gate 官方
+# 线路速度 Speed（按出口 IP 匹配，会话数 NumVpnSessions 做负载折扣）→
+# GH 测速 → 延迟。VPN Gate 数据抓不到时自动回退 GH 测速排序。
 def _parse_country_caps(raw: str) -> dict:
     caps = {}
     for part in re.split(r"[\s,]+", raw or ""):
@@ -2443,21 +2451,118 @@ def _net24(ip: str) -> str:
     return ".".join(parts[:3]) if len(parts) == 4 else (ip or "")
 
 
+VPNGATE_SIGNAL_URL = os.environ.get(
+    "VPNGATE_SIGNAL_URL", "http://www.vpngate.net/api/iphone/")
+
+
+def _fetch_vpngate_signals() -> dict:
+    """抓 VPN Gate 官方服务器列表，按服务器 IP 返回 {ip: {speed_mbps, sessions}}。
+
+    私有池出口 IP 即 SSTP 服务器公网 IP（gate data.json 已实测 exit.ip == ip），
+    故可按出口 IP 匹配官方线路速度 Speed 与当前会话数 NumVpnSessions——
+    这是出口本征质量信号，不经 CF、不受 GH 测速绕行失真影响。
+    抓取/解析失败返回空 dict，调用方回退 GH 测速排序，绝不因此中断运行。"""
+    try:
+        r = DIRECT_SESSION.get(VPNGATE_SIGNAL_URL, timeout=(8, 25))
+        if r.status_code != 200:
+            print(f"[!] VPN Gate 信号抓取 HTTP {r.status_code}，回退 GH 测速排序")
+            return {}
+        lines = [ln for ln in r.text.splitlines() if ln.strip()]
+        header_idx = None
+        for idx, line in enumerate(lines):
+            if line.lstrip("#").startswith("HostName"):
+                header_idx = idx
+                break
+        if header_idx is None:
+            print("[!] VPN Gate 信号无 CSV 表头，回退 GH 测速排序")
+            return {}
+        header = [h.strip().lstrip("*").lower()
+                  for h in lines[header_idx].lstrip("#").split(",")]
+        col = {name: i for i, name in enumerate(header) if name}
+        signals = {}
+        for row in csv.reader(io.StringIO("\n".join(lines[header_idx + 1:]))):
+            if not row or row[0].startswith(("*", "#")):
+                continue
+
+            def cell(name):
+                i = col.get(name)
+                return row[i].strip() if i is not None and i < len(row) else ""
+
+            ip = cell("ip")
+            if not ip:
+                continue
+
+            def to_float(name):
+                try:
+                    return float(cell(name))
+                except ValueError:
+                    return None
+
+            speed_bps = to_float("speed")
+            sessions = to_float("numvpnsessions")
+            signals[ip] = {
+                "speed_mbps": (speed_bps / 1_000_000) if speed_bps else None,
+                "sessions": int(sessions) if sessions is not None else None,
+            }
+        print(f"[*] VPN Gate 信号: {len(signals)} 台服务器（线路速度/会话数）")
+        return signals
+    except Exception as e:  # noqa: BLE001 - 信号只是排序辅助，失败必须降级
+        print(f"[!] VPN Gate 信号抓取失败 ({e})，回退 GH 测速排序")
+        return {}
+
+
 def _apply_private_country_caps(strict: list, backup: list):
-    """v3.10：私有直连池按国家限额（默认 JP≤8、KR≤5，其余国家不限）。
-    选优顺序：家宽优先 → 下载速度快优先 → 延迟低优先（符先生 2026-12-14 定：
-    速度优先，纯净度只作 ≤35 门槛、不参与排序）。超额者降入备选，不删除。
-    注：纯净度终审仍在本地 ping0。"""
+    """v3.10 私有直连池按国家限额（默认 JP≤8、KR≤5，其余国家不限），
+    v3.11 混合选优（符先生 2026-12-14 定）：家宽优先 → 纯净度分档
+    （Scamalytics ≤10 / ≤20 或查询失败 / ≤35；与 ping0 数据源不同，
+    逐分排名是假精度，故分档）→ VPN Gate 线路速度（封顶 200 Mbps，
+    会话数每 20 个约打五折做负载折扣；无信号者排后）→ GH 测速 → 延迟。
+    超额者降入备选，不删除。纯净度终审仍在本地 ping0。"""
     if not PRIVATE_COUNTRY_CAPS:
         return strict, backup
-
-    def _key(i):
-        return (0 if i.get("residential") else 1,
-                -(i.get("down_mbps") or 0), i.get("latency_ms") or 10 ** 9)
 
     by_cc = {}
     for i in strict:
         by_cc.setdefault(i["country"], []).append(i)
+    capped = {cc: lst for cc, lst in by_cc.items()
+              if PRIVATE_COUNTRY_CAPS.get(cc) is not None
+              and len(lst) > PRIVATE_COUNTRY_CAPS[cc]}
+    if not capped:
+        return strict, backup
+
+    signals = _fetch_vpngate_signals()
+    matched = 0
+    for lst in capped.values():
+        for i in lst:
+            sig = signals.get(i.get("exit_ip") or "")
+            i["vg_speed_mbps"] = sig.get("speed_mbps") if sig else None
+            i["vg_sessions"] = sig.get("sessions") if sig else None
+            if sig:
+                matched += 1
+    total_capped = sum(len(lst) for lst in capped.values())
+    print(f"[*] v3.11 私有池限额选优: 候选 {total_capped} 个，"
+          f"VPN Gate 信号匹配 {matched} 个")
+
+    def _key(i):
+        risk = i.get("risk")
+        if risk is None or risk < 0:
+            bucket = 1
+        elif risk <= 10:
+            bucket = 0
+        elif risk <= 20:
+            bucket = 1
+        else:
+            bucket = 2
+        speed = i.get("vg_speed_mbps")
+        sessions = i.get("vg_sessions")
+        if speed:
+            eff_speed = min(speed, 200.0) / (1 + (sessions or 0) / 20.0)
+        else:
+            eff_speed = 0.0
+        return (0 if i.get("residential") else 1, bucket, -eff_speed,
+                sessions if sessions is not None else 10 ** 9,
+                -(i.get("down_mbps") or 0), i.get("latency_ms") or 10 ** 9)
+
     kept, overflow = [], []
     for cc, lst in by_cc.items():
         cap = PRIVATE_COUNTRY_CAPS.get(cc)
@@ -2467,8 +2572,14 @@ def _apply_private_country_caps(strict: list, backup: list):
             ranked = sorted(lst, key=_key)
             kept.extend(ranked[:cap])
             overflow.extend(ranked[cap:])
-            print(f"[*] v3.10 私有池国家限额: {cc} {len(lst)} → {cap}"
-                  f"（速度优先选优，超额 {len(lst) - cap} 个降备选）")
+            print(f"[*] v3.11 私有池国家限额: {cc} {len(lst)} → {cap}"
+                  f"（混合选优，超额 {len(lst) - cap} 个降备选）")
+            for i in ranked[:cap]:
+                print(f"    入选 {cc} risk={i.get('risk')} "
+                      f"vg_speed={i.get('vg_speed_mbps')}Mbps "
+                      f"sessions={i.get('vg_sessions')} "
+                      f"gh_down={i.get('down_mbps')}Mbps "
+                      f"latency={i.get('latency_ms')}ms")
     return kept, backup + overflow
 
 
