@@ -43,6 +43,12 @@
                                   其余国家不限；超额降备选。v3.11 选优：家宽优先 →
                                   纯净度分档（≤10/≤20/≤35）→ VPN Gate 线路速度
                                   （会话数折扣）→ GH 测速 → 延迟）
+  PRIVATE_TYPE_CAPS               v3.12 私有池按类型限额（默认 "JP:8+5"：
+                                  日本家宽≤8、原生≤5、合计≤13，均须过严选关；
+                                  覆盖该国的 PRIVATE_COUNTRY_CAPS 总量限额）
+  PRIVATE_RETAIN_COUNTRIES        v3.12 稀缺国家保留（默认 "US,CA,NL"）：私有节点
+                                  GH 测活没过、但 gate 公开数据匹配到出口 IP 且
+                                  Scamalytics≤35 的，每出口留一条，本地 ping0 测活
 """
 
 from __future__ import annotations
@@ -254,6 +260,30 @@ def _parse_country_caps(raw: str) -> dict:
 
 
 PRIVATE_COUNTRY_CAPS = _parse_country_caps(os.environ.get("PRIVATE_COUNTRY_CAPS", "JP:8,KR:5"))
+
+
+# v3.12（用户 2026-12-14 定）：日本私有池家宽不超过 8、原生不超过 5、
+# 合共最多 13，前提是都过严选关（连通+纯净≤35；私有轨无速度门）。
+# 格式 "JP:8+5"（家宽上限+原生上限），空字符串=不用类型限额。
+def _parse_type_caps(raw: str) -> dict:
+    caps = {}
+    for part in re.split(r"[\s,]+", raw or ""):
+        m = re.fullmatch(r"([A-Za-z]{2}):(\d+)\+(\d+)", part.strip())
+        if m:
+            caps[m.group(1).upper()] = (int(m.group(2)), int(m.group(3)))
+    return caps
+
+
+PRIVATE_TYPE_CAPS = _parse_type_caps(os.environ.get("PRIVATE_TYPE_CAPS", "JP:8+5"))
+# v3.12（用户 2026-12-14 定）：美/加/荷私有出口稀缺，GH 测活没过不直接
+# 淘汰——gate 数据匹配出口 IP 且纯净度过关的保留，本地 ping0 测活终审。
+PRIVATE_RETAIN_COUNTRIES = {c.strip().upper() for c in
+                            os.environ.get("PRIVATE_RETAIN_COUNTRIES", "US,CA,NL").split(",")
+                            if c.strip()}
+GATE_DATA_URL = os.environ.get(
+    "GATE_DATA_URL", "https://jack197889.github.io/res-nodes-gate/data.json")
+GATE_NODES_URL = os.environ.get(
+    "GATE_NODES_URL", "https://jack197889.github.io/res-nodes-gate/nodes.txt")
 STRICT_MIN_DOWN_MBPS = _env_int("STRICT_MIN_DOWN_MBPS", 1)           # 严选池下载下限 (Mbps)
 # v3.9.1（用户 2026-11-26 定）：严选速度门由 5/2 降为下行 ≥1、不设上行门。
 # GH 测速是从美国机房量的「天花板参考」，不是用户本地的真实速度；1 Mbps
@@ -1234,6 +1264,7 @@ def extract_nodes_from_text(text: str) -> set:
 
 PRIORITY_URIS: set = set()      # 来自 PRIORITY_SOURCE_URLS 的节点链接（候选过多时优先保留）
 PRIVATE_URIS: set = set()       # v3.9：来自私有源（环境变量）的节点链接
+PRIVATE_ORDERED: list = []      # v3.12：私有源节点按订阅内出现顺序（与 gate nodes.txt 行序对照）
 
 
 def read_private_sources() -> list:
@@ -1270,6 +1301,27 @@ def read_extra_sources() -> list:
     return extra
 
 
+def _extract_nodes_ordered(text: str) -> list:
+    """同 extract_nodes_from_text 的解码逻辑，但保留出现顺序（v3.12 私有源对照 gate 行序用）。"""
+    probe = (text or "").strip()
+    for _ in range(3):
+        if any(h in probe for h in SCHEME_HINTS):
+            break
+        decoded = b64_decode(probe)
+        if not decoded or decoded == probe:
+            break
+        probe = decoded
+    if "&amp;" in probe:
+        probe = html.unescape(probe)
+    seen, out = set(), []
+    for m in NODE_RE.findall(probe):
+        uri = m.strip().rstrip(",;")
+        if len(uri) > 12 and uri not in seen:
+            seen.add(uri)
+            out.append(uri)
+    return out
+
+
 def fetch_raw_nodes() -> list:
     nodes = set()
     _priv_urls = read_private_sources()
@@ -1282,20 +1334,22 @@ def fetch_raw_nodes() -> list:
             try:
                 r = DIRECT_SESSION.get(url, timeout=(8, 25))
                 if r.status_code == 200:
-                    return url, extract_nodes_from_text(r.content.decode("utf-8", errors="ignore"))
+                    text = r.content.decode("utf-8", errors="ignore")
+                    return url, extract_nodes_from_text(text), _extract_nodes_ordered(text)
             except Exception:  # noqa: BLE001
                 time.sleep(1)
-        return url, set()
+        return url, set(), []
 
     with ThreadPoolExecutor(MAX_WORKERS_FETCH) as ex:
         for fut in as_completed([ex.submit(_fetch, u) for u in all_source_urls]):
-            url, got = fut.result()
+            url, got, ordered = fut.result()
             print(f"    {'+' if got else '-'} {len(got):>5}  {url}")
             nodes.update(got)
             if url in PRIORITY_SOURCE_URLS:
                 PRIORITY_URIS.update(got)
             if url in _priv_urls:
                 PRIVATE_URIS.update(got)
+                PRIVATE_ORDERED.extend(ordered)
     print(f"[*] 初始抓取总量: {len(nodes)}")
     return list(nodes)
 
@@ -1582,13 +1636,13 @@ def test_single_node(item: dict):
     return None
 
 
-def run_liveness_test(candidates: list) -> list:
+def run_liveness_test(candidates: list):
     total = len(candidates)
     print(f"[*] 真实测活: {total} 个节点 (并发 {MAX_WORKERS_TEST}) ...")
-    results, done, t0 = [], 0, time.time()
+    results, failed, done, t0 = [], [], 0, time.time()
     with ThreadPoolExecutor(max_workers=MAX_WORKERS_TEST) as ex:
-        futs = [ex.submit(test_single_node, it) for it in candidates]
-        for fut in as_completed(futs):
+        fut_map = {ex.submit(test_single_node, it): it for it in candidates}
+        for fut in as_completed(fut_map):
             done += 1
             try:
                 r = fut.result()
@@ -1596,6 +1650,8 @@ def run_liveness_test(candidates: list) -> list:
                 r = None
             if r:
                 results.append(r)
+            else:
+                failed.append(fut_map[fut])
             if done % 100 == 0 or done == total:
                 print(f"    进度 {done}/{total} | 存活 {len(results)} | 用时 {int(time.time() - t0)}s")
     print(f"[+] 测活通过: {len(results)}")
@@ -1906,6 +1962,101 @@ def apply_exit_blacklist(results: list, blacklist: set) -> list:
         print(f"[*] 黑名单剔除 {BLACKLIST_DROPPED} 个出口，剩余 {len(kept)} 个节点")
         bump("blacklist_dropped", BLACKLIST_DROPPED)
     return kept
+
+
+_GATE_NAME_CC = {"美国": "US", "加拿大": "CA", "荷兰": "NL", "日本": "JP",
+                 "韩国": "KR", "法国": "FR", "意大利": "IT", "爱尔兰": "IE"}
+
+
+def _parse_gate_node_name(name: str):
+    """gate nodes.txt 名称如「美国-住宅-04-线1」→ (cc, 出口序号, 线号)。解析不了返回 None。"""
+    m = re.match(r"^([\u4e00-\u9fff]+)-[^-]+-(\d+)-线(\d+)$", (name or "").strip())
+    if not m or m.group(1) not in _GATE_NAME_CC:
+        return None
+    return _GATE_NAME_CC[m.group(1)], int(m.group(2)), int(m.group(3))
+
+
+def retain_scarce_private(results: list, failed: list) -> list:
+    """v3.12（用户 2026-12-14 定）：美/加/荷私有出口稀缺，GH 测活没过不淘汰，
+    前提是纯净度过关——测活没过拿不到出口 IP，故用 gate 公开数据
+    （data.json 出口 IP + nodes.txt 行序）匹配：私有订阅与 nodes.txt 同序
+    同长、且已测活私有节点的国家与行序映射一致率 ≥90% 才启用；
+    匹配出口 Scamalytics≤35 的每出口留一条（线1优先），合成测活结果
+    进正常分类/风控管线，活不活交用户本地 ping0 终审。任何一步对不上
+    就整段跳过，绝不猜。"""
+    if not PRIVATE_RETAIN_COUNTRIES or not PRIVATE_ORDERED or not failed:
+        return results
+    failed_priv = [c for c in failed if c.get("raw") in PRIVATE_URIS]
+    if not failed_priv:
+        return results
+    try:
+        r_nodes = DIRECT_SESSION.get(GATE_NODES_URL, timeout=(8, 25))
+        r_data = DIRECT_SESSION.get(GATE_DATA_URL, timeout=(8, 25))
+        if r_nodes.status_code != 200 or r_data.status_code != 200:
+            print("[!] v3.12 稀缺保留: gate 数据抓取失败，跳过")
+            return results
+        gate_lines = [ln.strip() for ln in r_nodes.text.splitlines() if ln.strip()]
+        gate_data = r_data.json()
+    except Exception as e:  # noqa: BLE001
+        print(f"[!] v3.12 稀缺保留: gate 数据异常 ({e})，跳过")
+        return results
+    if len(gate_lines) != len(PRIVATE_ORDERED):
+        print(f"[!] v3.12 稀缺保留: 私有订阅 {len(PRIVATE_ORDERED)} 条与 gate "
+              f"nodes.txt {len(gate_lines)} 行不等长，行序对照不可靠，跳过")
+        return results
+    index_of = {uri: i for i, uri in enumerate(PRIVATE_ORDERED)}
+
+    def mapped(uri):
+        i = index_of.get(uri)
+        if i is None or "#" not in gate_lines[i]:
+            return None
+        return _parse_gate_node_name(gate_lines[i].split("#", 1)[1].split("$")[0])
+
+    # 行序对照验证：已测活私有节点的实测国家 vs 映射国家
+    agree = total = 0
+    for r in results:
+        if r.get("raw") in PRIVATE_URIS and r.get("exit_country"):
+            m = mapped(r["raw"])
+            if m:
+                total += 1
+                agree += m[0] == r["exit_country"]
+    if total < 20 or agree / total < 0.9:
+        print(f"[!] v3.12 稀缺保留: 行序对照一致率 {agree}/{total} 不足，跳过")
+        return results
+    print(f"[*] v3.12 稀缺保留: 行序对照一致 {agree}/{total}，启用")
+
+    countries = gate_data.get("countries") or {}
+    alive_exits = {r.get("exit_ip") for r in results if r.get("exit_ip")}
+    retained, seen_exit = [], set()
+    # 线1优先：按线号排序后每出口只留第一条
+    cands = []
+    for c in failed_priv:
+        m = mapped(c["raw"])
+        if m and m[0] in PRIVATE_RETAIN_COUNTRIES:
+            cands.append((m[2], m[0], m[1], c))
+    for _line, cc, idx, c in sorted(cands, key=lambda x: x[0]):
+        nodes = (countries.get(cc) or {}).get("nodes") or []
+        if not (1 <= idx <= len(nodes)):
+            continue
+        node = nodes[idx - 1]
+        exit_ip = ((node.get("exit") or {}).get("ip") or node.get("ip") or "").strip()
+        if not exit_ip or exit_ip in alive_exits or exit_ip in seen_exit:
+            continue
+        seen_exit.add(exit_ip)
+        risk = scamalytics_fraud_score(exit_ip)
+        if risk > MAX_RISK_SCORE:
+            print(f"[*] v3.12 稀缺保留: {cc}-{idx:02d} 纯净度 {risk} > {MAX_RISK_SCORE}，淘汰")
+            continue
+        retained.append({
+            "raw": c["raw"], "outbound": c["outbound"], "server": c["server"],
+            "port": c["port"], "proto": c["proto"], "ip": c.get("ip") or exit_ip,
+            "latency_ms": node.get("latency_ms") or 9999,
+            "exit_ip": exit_ip, "exit_country": cc, "speed_bps": None,
+            "retained_unverified": True,
+        })
+        print(f"[*] v3.12 稀缺保留: {cc}-{idx:02d} 纯净度 {risk} 过关，"
+              f"GH 测活未过，保留待本地 ping0 测活")
+    return results + retained
 
 
 def classify_results(results: list):
@@ -2461,62 +2612,114 @@ def _net24(ip: str) -> str:
 
 VPNGATE_SIGNAL_URL = os.environ.get(
     "VPNGATE_SIGNAL_URL", "http://www.vpngate.net/api/iphone/")
+# v3.12：官方接口只给约 100 台服务器，而 gate 候选来自官方+3 镜像并集
+# （约 390 台），只查官方匹配率极低（#181 实测 2/48）。信号源扩到与
+# gate 相同的官方+3 镜像合并，官方优先、镜像补缺。
+VPNGATE_SIGNAL_MIRRORS = [
+    "https://raw.githubusercontent.com/rainsstory/vpngate-mirror/main/api/iphone/index.html",
+    "https://raw.githubusercontent.com/GeorgeXie2333/vpngate-list-mirror/main/data/vpngate.csv",
+    "https://raw.githubusercontent.com/fdciabdul/Vpngate-Scraper-API/main/json/data.json",
+]
+
+
+def _parse_vpngate_csv(text: str) -> dict:
+    lines = [ln for ln in (text or "").splitlines() if ln.strip()]
+    header_idx = None
+    for idx, line in enumerate(lines):
+        if line.lstrip("#").startswith("HostName"):
+            header_idx = idx
+            break
+    if header_idx is None:
+        return {}
+    header = [h.strip().lstrip("*").lower()
+              for h in lines[header_idx].lstrip("#").split(",")]
+    col = {name: i for i, name in enumerate(header) if name}
+    signals = {}
+    for row in csv.reader(io.StringIO("\n".join(lines[header_idx + 1:]))):
+        if not row or row[0].startswith(("*", "#")):
+            continue
+
+        def cell(name, row=row):
+            i = col.get(name)
+            return row[i].strip() if i is not None and i < len(row) else ""
+
+        ip = cell("ip")
+        if not ip:
+            continue
+
+        def to_float(name):
+            try:
+                return float(cell(name))
+            except ValueError:
+                return None
+
+        speed_bps = to_float("speed")
+        sessions = to_float("numvpnsessions")
+        signals[ip] = {
+            "speed_mbps": (speed_bps / 1_000_000) if speed_bps else None,
+            "sessions": int(sessions) if sessions is not None else None,
+        }
+    return signals
+
+
+def _parse_vpngate_json(text: str) -> dict:
+    """fdciabdul 镜像格式：[{"servers": [{"ip","speed","numvpnsessions",...}]}]。"""
+    try:
+        data = json.loads(text)
+    except (ValueError, TypeError):
+        return {}
+    rows = []
+    if isinstance(data, list):
+        for entry in data:
+            if isinstance(entry, dict) and isinstance(entry.get("servers"), list):
+                rows.extend(entry["servers"])
+            elif isinstance(entry, dict):
+                rows.append(entry)
+    signals = {}
+    for row in rows:
+        if not isinstance(row, dict):
+            continue
+        ip = str(row.get("ip") or "").strip()
+        if not ip:
+            continue
+        try:
+            speed_bps = float(row.get("speed") or 0) or None
+        except (TypeError, ValueError):
+            speed_bps = None
+        try:
+            sessions = int(float(row.get("numvpnsessions")))
+        except (TypeError, ValueError):
+            sessions = None
+        signals[ip] = {
+            "speed_mbps": (speed_bps / 1_000_000) if speed_bps else None,
+            "sessions": sessions,
+        }
+    return signals
 
 
 def _fetch_vpngate_signals() -> dict:
-    """抓 VPN Gate 官方服务器列表，按服务器 IP 返回 {ip: {speed_mbps, sessions}}。
-
-    私有池出口 IP 即 SSTP 服务器公网 IP（gate data.json 已实测 exit.ip == ip），
-    故可按出口 IP 匹配官方线路速度 Speed 与当前会话数 NumVpnSessions——
-    这是出口本征质量信号，不经 CF、不受 GH 测速绕行失真影响。
-    抓取/解析失败返回空 dict，调用方回退 GH 测速排序，绝不因此中断运行。"""
-    try:
-        r = DIRECT_SESSION.get(VPNGATE_SIGNAL_URL, timeout=(8, 25))
-        if r.status_code != 200:
-            print(f"[!] VPN Gate 信号抓取 HTTP {r.status_code}，回退 GH 测速排序")
-            return {}
-        lines = [ln for ln in r.text.splitlines() if ln.strip()]
-        header_idx = None
-        for idx, line in enumerate(lines):
-            if line.lstrip("#").startswith("HostName"):
-                header_idx = idx
-                break
-        if header_idx is None:
-            print("[!] VPN Gate 信号无 CSV 表头，回退 GH 测速排序")
-            return {}
-        header = [h.strip().lstrip("*").lower()
-                  for h in lines[header_idx].lstrip("#").split(",")]
-        col = {name: i for i, name in enumerate(header) if name}
-        signals = {}
-        for row in csv.reader(io.StringIO("\n".join(lines[header_idx + 1:]))):
-            if not row or row[0].startswith(("*", "#")):
+    """抓 VPN Gate 服务器列表（官方+3 镜像合并，v3.12），按服务器 IP 返回
+    {ip: {speed_mbps, sessions}}。私有池出口 IP 即 SSTP 服务器公网 IP
+    （gate data.json 已实测 exit.ip == ip），故可按出口 IP 匹配线路速度
+    Speed 与会话数 NumVpnSessions——这是出口本征质量信号，不经 CF、
+    不受 GH 测速绕行失真影响。官方优先、镜像补缺；全部失败返回空
+    dict，调用方回退 GH 测速排序，绝不因此中断运行。"""
+    signals = {}
+    for url in [VPNGATE_SIGNAL_URL] + VPNGATE_SIGNAL_MIRRORS:
+        try:
+            r = DIRECT_SESSION.get(url, timeout=(8, 25))
+            if r.status_code != 200:
                 continue
-
-            def cell(name):
-                i = col.get(name)
-                return row[i].strip() if i is not None and i < len(row) else ""
-
-            ip = cell("ip")
-            if not ip:
-                continue
-
-            def to_float(name):
-                try:
-                    return float(cell(name))
-                except ValueError:
-                    return None
-
-            speed_bps = to_float("speed")
-            sessions = to_float("numvpnsessions")
-            signals[ip] = {
-                "speed_mbps": (speed_bps / 1_000_000) if speed_bps else None,
-                "sessions": int(sessions) if sessions is not None else None,
-            }
-        print(f"[*] VPN Gate 信号: {len(signals)} 台服务器（线路速度/会话数）")
-        return signals
-    except Exception as e:  # noqa: BLE001 - 信号只是排序辅助，失败必须降级
-        print(f"[!] VPN Gate 信号抓取失败 ({e})，回退 GH 测速排序")
-        return {}
+            got = _parse_vpngate_csv(r.text) or _parse_vpngate_json(r.text)
+            for ip, sig in got.items():
+                signals.setdefault(ip, sig)
+        except Exception:  # noqa: BLE001 - 单源失败不影响其余来源
+            continue
+    if signals:
+        print(f"[*] VPN Gate 信号: {len(signals)} 台服务器（官方+镜像合并，线路速度/会话数）")
+    else:
+        print("[!] VPN Gate 信号抓取全部失败，回退 GH 测速排序")
+    return signals
 
 
 def _apply_private_country_caps(strict: list, backup: list):
@@ -2526,15 +2729,20 @@ def _apply_private_country_caps(strict: list, backup: list):
     逐分排名是假精度，故分档）→ VPN Gate 线路速度（封顶 200 Mbps，
     会话数每 20 个约打五折做负载折扣；无信号者排后）→ GH 测速 → 延迟。
     超额者降入备选，不删除。纯净度终审仍在本地 ping0。"""
-    if not PRIVATE_COUNTRY_CAPS:
+    if not PRIVATE_COUNTRY_CAPS and not PRIVATE_TYPE_CAPS:
         return strict, backup
+
+    def _total_cap(cc):
+        if cc in PRIVATE_TYPE_CAPS:
+            res_cap, nat_cap = PRIVATE_TYPE_CAPS[cc]
+            return res_cap + nat_cap
+        return PRIVATE_COUNTRY_CAPS.get(cc)
 
     by_cc = {}
     for i in strict:
         by_cc.setdefault(i["country"], []).append(i)
     capped = {cc: lst for cc, lst in by_cc.items()
-              if PRIVATE_COUNTRY_CAPS.get(cc) is not None
-              and len(lst) > PRIVATE_COUNTRY_CAPS[cc]}
+              if _total_cap(cc) is not None and len(lst) > _total_cap(cc)}
     if not capped:
         return strict, backup
 
@@ -2573,11 +2781,28 @@ def _apply_private_country_caps(strict: list, backup: list):
 
     kept, overflow = [], []
     for cc, lst in by_cc.items():
-        cap = PRIVATE_COUNTRY_CAPS.get(cc)
+        cap = _total_cap(cc)
         if cap is None or len(lst) <= cap:
             kept.extend(lst)
         else:
             ranked = sorted(lst, key=_key)
+            if cc in PRIVATE_TYPE_CAPS:
+                # v3.12 类型限额：家宽/原生分别封顶，合计不超 cap；
+                # 某类不足时不超另一类上限补位（用户字面限额）。
+                res_cap, nat_cap = PRIVATE_TYPE_CAPS[cc]
+                res = [i for i in ranked if i.get("residential")]
+                nat = [i for i in ranked if i.get("native_final")]
+                other = [i for i in ranked
+                         if not i.get("residential") and not i.get("native_final")]
+                # 字面执行用户限额：家宽≤res_cap、原生≤nat_cap，不互相补位超限
+                chosen = res[:res_cap] + nat[:nat_cap]
+                cap = len(chosen)
+                chosen_set = {id(i) for i in chosen}
+                ranked = sorted(chosen, key=_key) + [i for i in ranked
+                                                     if id(i) not in chosen_set]
+                print(f"[*] v3.12 私有池类型限额: {cc} 家宽 {len(res)}→"
+                      f"{sum(1 for i in chosen if i.get('residential'))}、原生 {len(nat)}→"
+                      f"{sum(1 for i in chosen if i.get('native_final'))}，合计 {len(chosen)}")
             kept.extend(ranked[:cap])
             overflow.extend(ranked[cap:])
             print(f"[*] v3.11 私有池国家限额: {cc} {len(lst)} → {cap}"
@@ -3261,6 +3486,7 @@ def print_diagnostics():
         print("[!] sing-box 启动失败原因 Top5 (若数量很大，多半是内核版本与配置字段不兼容):")
         for msg, n in START_ERRORS.most_common(5):
             print(f"    {n:>5} × {msg}")
+    return results, failed
 
 
 def main():
@@ -3291,7 +3517,8 @@ def main():
         print(f"[*] 候选过多，截取 {MAX_CANDIDATES} 个测试：目标地区专属源节点优先 "
               f"({kept_pri}/{len(pri)} 保留)，其余随机补足 (可用 MAX_CANDIDATES 调整)")
 
-    results = run_liveness_test(candidates)
+    results, failed = run_liveness_test(candidates)
+    results = retain_scarce_private(results, failed)
     print_diagnostics()
     if not results:
         print("[!] 没有存活节点 —— 为避免覆盖旧订阅，本次不写入输出。")
