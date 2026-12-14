@@ -2046,7 +2046,15 @@ def classify_results(results: list):
         print(f"[*] 风控值过滤: 淘汰风控值 > {MAX_RISK_SCORE} 的节点 (家宽/原生/普通均适用) ...")
     residential = risk_select(residential, MAX_RESIDENTIAL, "家宽")
     native = risk_select(native, MAX_NATIVE, "原生")
-    selected_normal = risk_select(normal, MAX_NORMAL, "普通")
+    # v3.11.1（用户 2026-12-14 定）：私有源普通节点豁免公开普通池
+    # MAX_NORMAL 上限——它们单独成 private_direct 池、不进公开严选，
+    # 且 ET 链延迟秒级，按延迟抢 50 个名额必输，纯属误杀通道。
+    # 豁免只免人数上限：连通（已测活）与 Scamalytics ≤35 照常筛选。
+    private_normal = [i for i in normal if i.get("private")]
+    public_normal = [i for i in normal if not i.get("private")]
+    selected_normal = risk_select(public_normal, MAX_NORMAL, "普通")
+    if private_normal:
+        selected_normal += risk_select(private_normal, 0, "普通-私有豁免")
     queried = [i for i in items if i["risk"] is not None]
     if len(queried) >= 10 and sum(1 for i in queried if i["risk"] < 0) / len(queried) > 0.5:
         print("[!] 超过一半的风控查询失败 (可能被 scamalytics 拦截)，本次风控过滤基本没有生效")
