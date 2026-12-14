@@ -3500,6 +3500,7 @@ def main():
         print("[!] 没有可解析的节点，请检查订阅源 / 网络")
         sys.exit(1)
 
+    _priv_before = [c for c in candidates if c.get("raw") in PRIVATE_URIS]
     candidates = prefilter_candidates(candidates)
     if not candidates:
         print("[!] 预检后没有节点，请检查网络 / DNS")
@@ -3517,6 +3518,10 @@ def main():
               f"({kept_pri}/{len(pri)} 保留)，其余随机补足 (可用 MAX_CANDIDATES 调整)")
 
     results, failed = run_liveness_test(candidates)
+    # v3.12.2：预检/截取阶段被刷掉的私有候选也进稀缺保留池
+    # （#183 荷兰出口未进保留名单，疑似死在预检而非测活）。
+    _tested = {c.get("raw") for c in candidates}
+    failed = failed + [c for c in _priv_before if c.get("raw") not in _tested]
     results = retain_scarce_private(results, failed)
     print_diagnostics()
     if not results:
