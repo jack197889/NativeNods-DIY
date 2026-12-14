@@ -39,6 +39,8 @@
                                   Secret、运行时注入，绝不写入仓库文件）：其节点
                                   只过连通/纯净/速度三关，单独成 private_direct
                                   池随产出同步私库，永不加前置、永不进公开池
+  PRIVATE_COUNTRY_CAPS            v3.10 私有池按国家限额（默认 "JP:8,KR:5"，
+                                  其余国家不限；速度优先选优、纯净度只作 ≤35 门槛，超额降备选）
 """
 
 from __future__ import annotations
@@ -230,6 +232,20 @@ EXCLUDED_COUNTRIES = set(
 )
 OTHER_MAX_PER_COUNTRY = _env_int("OTHER_MAX_PER_COUNTRY", 5)    # 其他国家档：每国最多送测几个（按延迟取最快）
 OTHER_MAX_TOTAL = _env_int("OTHER_MAX_TOTAL", 50)               # 其他国家档：送测总数上限（护栏，防测速阶段膨胀）
+
+# v3.10（用户 2026-12-14 定）：私有源（ET2 日韩家宽等）按实测出口国家限额——
+# 日本最多 8、韩国最多 5（速度优先选优，纯净度只作 ≤35 门槛），其余国家不限
+# （美/加/荷等稀缺国家本身就少，一个不丢）。格式 "JP:8,KR:5"，空字符串=不限。
+def _parse_country_caps(raw: str) -> dict:
+    caps = {}
+    for part in re.split(r"[\s,]+", raw or ""):
+        m = re.fullmatch(r"([A-Za-z]{2}):(\d+)", part.strip())
+        if m:
+            caps[m.group(1).upper()] = int(m.group(2))
+    return caps
+
+
+PRIVATE_COUNTRY_CAPS = _parse_country_caps(os.environ.get("PRIVATE_COUNTRY_CAPS", "JP:8,KR:5"))
 STRICT_MIN_DOWN_MBPS = _env_int("STRICT_MIN_DOWN_MBPS", 1)           # 严选池下载下限 (Mbps)
 # v3.9.1（用户 2026-11-26 定）：严选速度门由 5/2 降为下行 ≥1、不设上行门。
 # GH 测速是从美国机房量的「天花板参考」，不是用户本地的真实速度；1 Mbps
@@ -2425,6 +2441,35 @@ def _net24(ip: str) -> str:
     return ".".join(parts[:3]) if len(parts) == 4 else (ip or "")
 
 
+def _apply_private_country_caps(strict: list, backup: list):
+    """v3.10：私有直连池按国家限额（默认 JP≤8、KR≤5，其余国家不限）。
+    选优顺序：家宽优先 → 下载速度快优先 → 延迟低优先（符先生 2026-12-14 定：
+    速度优先，纯净度只作 ≤35 门槛、不参与排序）。超额者降入备选，不删除。
+    注：纯净度终审仍在本地 ping0。"""
+    if not PRIVATE_COUNTRY_CAPS:
+        return strict, backup
+
+    def _key(i):
+        return (0 if i.get("residential") else 1,
+                -(i.get("down_mbps") or 0), i.get("latency_ms") or 10 ** 9)
+
+    by_cc = {}
+    for i in strict:
+        by_cc.setdefault(i["country"], []).append(i)
+    kept, overflow = [], []
+    for cc, lst in by_cc.items():
+        cap = PRIVATE_COUNTRY_CAPS.get(cc)
+        if cap is None or len(lst) <= cap:
+            kept.extend(lst)
+        else:
+            ranked = sorted(lst, key=_key)
+            kept.extend(ranked[:cap])
+            overflow.extend(ranked[cap:])
+            print(f"[*] v3.10 私有池国家限额: {cc} {len(lst)} → {cap}"
+                  f"（速度优先选优，超额 {len(lst) - cap} 个降备选）")
+    return kept, backup + overflow
+
+
 def build_purpose_pools(groups: dict) -> dict:
     """按用途出池：美国 Gemini 池 / 荷兰 TikTok 池，各分严选（平台+速度全过）
     与备选（平台过、速度未达或未测）。同时写 platform_report.json。"""
@@ -2575,6 +2620,7 @@ def build_purpose_pools(groups: dict) -> dict:
             # v3.9.1（用户 2026-11-26 定）：私有道不设速度门——连通
             # 且纯净即进严选（速度终审在用户本地），只保留 /24 上限
             _s, _b = _split(_lst, eligible=lambda i: not i.get("purity_dirty"))
+            _s, _b = _apply_private_country_caps(_s, _b)
         else:
             _s, _b = _split(_lst)
         _pairs[f"{_name}_strict"], _pairs[f"{_name}_backup"] = _s, _b
