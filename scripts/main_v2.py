@@ -2984,6 +2984,39 @@ def build_purpose_pools(groups: dict) -> dict:
     counts["strict_all"] = export_group(
         strict_all, os.path.join(PURPOSE_DIR, "strict_all.txt"),
         os.path.join(PURPOSE_DIR, "strict_all-clash.yaml"))
+    # v3.13（2026-12-26 定版）：出口 IP 随严选节点导出到 output/strict_exits.json。
+    # 出口本就是测活时经节点 IP echo 实测的（probe 里 exit_ip），这里只是落盘，
+    # 不新增任何请求。output/ 整体只同步私库 clean-notes-sub，不进公开仓库。
+    # 本地严选全自动流程按 server+port+proto（链式转换后不变）或 name 匹配回
+    # 链式订阅条目，再按 exit_ip 查 ping0，省掉本地测出口一步。
+    # exit_ip 为空表示 GH 测活时 echo 没测出，不淘汰节点，本地补测或记未测出。
+    _exits = []
+    for _pool, _lst in (("strict_all", strict_all),
+                        ("private_direct_strict", pools.get("private_direct_strict", []))):
+        _counters = collections.Counter()
+        for _i in _lst:
+            _counters[_i["country"]] += 1
+            _ob = _i.get("outbound") or {}
+            _exits.append({
+                "pool": _pool,
+                "name": make_node_name(_i, _counters[_i["country"]]),
+                "country": _i["country"], "city": _i.get("city") or "",
+                "tag": _i.get("tag") or "",
+                "proto": _i.get("proto") or _ob.get("type") or "",
+                "server": _ob.get("server") or _i.get("server") or "",
+                "port": _ob.get("server_port") or _i.get("port"),
+                "exit_ip": _i.get("exit_ip") or "",
+                "exit_country": _i.get("exit_country") or "",
+                "risk": _i.get("risk"),
+                "down_mbps": _i.get("down_mbps"),
+            })
+    write_text(os.path.join(OUTPUT_DIR, "strict_exits.json"),
+               json.dumps({"updated": datetime.now(timezone.utc).strftime("%Y-%m-%d %H:%M:%S UTC"),
+                           "count": len(_exits),
+                           "with_exit": sum(1 for _e in _exits if _e["exit_ip"]),
+                           "nodes": _exits}, indent=1, ensure_ascii=False))
+    print(f"[*] strict_exits.json: {len(_exits)} 条, "
+          f"有出口 {sum(1 for _e in _exits if _e['exit_ip'])} 条")
     report = []
     for i in items:
         if not i.get("platform"):
