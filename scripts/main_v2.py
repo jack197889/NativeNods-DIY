@@ -38,7 +38,11 @@
   PRIVATE_SOURCE_URLS             v3.9 私有源订阅地址（逗号/空白分隔，只存仓库
                                   Secret、运行时注入，绝不写入仓库文件）：其节点
                                   只过连通/纯净/速度三关，单独成 private_direct
-                                  池随产出同步私库，永不加前置、永不进公开池
+                                  池随产出同步私库，永不加前置、永不进公开池。
+                                  v3.14：private 家宽不查平台；确属非家宽
+                                  （原生/普通）者同公开池走平台探针，判定只
+                                  随 strict_exits.json 导出、不作入池门槛；
+                                  分类拿不准保守按家宽、不查
   PRIVATE_COUNTRY_CAPS            v3.10 私有池按国家限额（默认 "JP:8,KR:5"，
                                   其余国家不限；超额降备选。v3.11 选优：家宽优先 →
                                   纯净度分档（≤10/≤20/≤35）→ VPN Gate 线路速度
@@ -2505,20 +2509,93 @@ def _with_node_session(item, fn):
     return None
 
 
+def _private_platform_exempt(item: dict) -> bool:
+    """v3.14：private 节点是否豁免平台探针（家宽照旧不查）。
+
+    只有「确属非家宽」才查：net_type=datacenter 且置信度达标
+    （classify_network_type 的机房判定最低 60）。其余一律豁免：
+    家宽/移动家宽、net_type=residential/mobile 但未达家宽标准
+    （广播/低置信，可能是真家宽）、net_type=unknown 或字段缺失
+    （分类拿不准保守按家宽）。公开节点永不豁免，照旧全查。"""
+    if not item.get("private"):
+        return False
+    if item.get("residential") or item.get("tag") in ("家宽", "移动家宽"):
+        return True
+    if item.get("net_type") != "datacenter":
+        return True
+    try:
+        return int(item.get("confidence") or 0) < 60
+    except (TypeError, ValueError):
+        return True
+
+
+def _platform_verdict(value) -> str:
+    """现有探针判定原样归一：Yes→pass、No*→fail，其余→unknown
+    （含「失败(网络)」「未知」与空值；部分可用如 No(仅网页版可用)
+    归 fail，细节保留在 raw 里）。"""
+    v = str(value or "").strip()
+    if v == "Yes":
+        return "pass"
+    if v.startswith("No"):
+        return "fail"
+    return "unknown"
+
+
+def _platform_export(item: dict) -> dict:
+    """v3.14：strict_exits.json 的 platform 字段（每条必有、形状固定）。
+
+    checked=False 表示未查（private 家宽/不确定豁免或无出口 IP），
+    五项判定全 unknown、raw=None；checked=True 但 raw=None 表示探针
+    会话没起来、判定全 unknown；checked=True 且 raw 非空时
+    时五项为 pass/fail/unknown，raw 为 _probe_platform 原始判定
+    （含 gemini_diag）原样保留。youtube/gemini 的 pass 只表示平台
+    可用，认的地区看 *_region（严选口径须再核地区与 country 一致）；
+    tiktok 无可用性判定，pass=认的地区与 country 一致、fail=认成
+    别的地区、unknown=没认出地区。"""
+    p = item.get("platform") if isinstance(item.get("platform"), dict) else None
+    out = {"checked": bool(p) or bool(item.get("platform_checked")),
+           "gemini": "unknown", "claude": "unknown", "chatgpt": "unknown",
+           "youtube": "unknown", "tiktok": "unknown",
+           "youtube_region": "", "gemini_region": "", "tiktok_region": "",
+           "raw": dict(p) if p else None}
+    if not p:
+        return out
+    out["gemini"] = _platform_verdict(p.get("gemini"))
+    out["claude"] = _platform_verdict(p.get("claude"))
+    out["chatgpt"] = _platform_verdict(p.get("chatgpt"))
+    out["youtube"] = _platform_verdict(p.get("youtube"))
+    out["youtube_region"] = str(p.get("youtube_region") or "")
+    out["gemini_region"] = str(p.get("gemini_region") or "")
+    tk_region = str(p.get("tiktok_region") or "").strip().upper()
+    out["tiktok_region"] = tk_region if re.fullmatch(r"[A-Z]{2}", tk_region) else ""
+    country = str(item.get("country") or "").strip().upper()
+    if out["tiktok_region"] and re.fullmatch(r"[A-Z]{2}", country):
+        out["tiktok"] = "pass" if out["tiktok_region"] == country else "fail"
+    return out
+
+
 def platform_check_stage(groups: dict):
     """对精选结果做平台验证：按出口 IP 选延迟最低的节点为代表实测，
-    结果回填同出口全部节点（item["platform"]）。"""
+    结果回填同出口全部节点（item["platform"]）。
+    v3.14：private 家宽/分类不确定者豁免（不作代表、不回填，哪怕
+    同出口已有公开节点测过）；private 确属非家宽者与公开节点同池
+    按出口去重实测，并发与探针请求类型不变。"""
     items = groups["residential"] + groups["native"] + groups["normal"]
     reps = {}
+    exempt = 0
     for it in items:
-        if it.get("private"):
-            continue  # v3.9：私有源节点不查平台（只过连通/纯净/速度三关）
+        it["platform"] = None
+        it["platform_checked"] = False
+        if _private_platform_exempt(it):
+            exempt += 1
+            continue
         key = it.get("exit_ip")
         if not key:
             continue
         if key not in reps or it["latency_ms"] < reps[key]["latency_ms"]:
             reps[key] = it
-    print(f"[*] 平台验证: {len(items)} 个节点 / {len(reps)} 个独立出口，并发 {PLATFORM_WORKERS} ...")
+    print(f"[*] 平台验证: {len(items)} 个节点 / {len(reps)} 个独立出口"
+          f"（private 家宽/不确定豁免 {exempt} 个），并发 {PLATFORM_WORKERS} ...")
     results = {}
     with ThreadPoolExecutor(max_workers=PLATFORM_WORKERS) as ex:
         futs = {ex.submit(_with_node_session, rep, _probe_platform): ip
@@ -2529,7 +2606,11 @@ def platform_check_stage(groups: dict):
             except Exception:  # noqa: BLE001
                 results[futs[fut]] = None
     for it in items:
-        it["platform"] = results.get(it.get("exit_ip"))
+        if _private_platform_exempt(it):
+            continue  # 豁免者保持 platform=None / checked=False
+        if it.get("exit_ip") in results:
+            it["platform"] = results[it["exit_ip"]]
+            it["platform_checked"] = True
     ok = sum(1 for v in results.values() if v)
     us = [i for i in items if i["country"] == "US" and i.get("platform")]
     nl = [i for i in items if i["country"] == "NL" and i.get("platform")]
@@ -2824,10 +2905,13 @@ def build_purpose_pools(groups: dict) -> dict:
     # v3.9：私有源节点先分出去——不进任何公开用途池（防混进公开
     # 严选、防被私库链式转换误加前置），只过纯净（能进 groups 即
     # Scamalytics ≤35）+ 速度两关，单独成 private_direct 池。
+    # v3.14：private 非家宽的平台判定只随 strict_exits.json 导出，
+    # 不作 private_direct 入池门槛（家宽不查、判定不过也不淘汰）。
     private_items = [i for i in items if i.get("private")]
     items = [i for i in items if not i.get("private")]
     if private_items:
-        print(f"[*] v3.9 私有直连候选: {len(private_items)} 个（不查平台、不设速度门，只过连通+纯净）")
+        print(f"[*] v3.9 私有直连候选: {len(private_items)} 个"
+              f"（家宽/不确定不查平台、非家宽判定只导出不设门、不设速度门，只过连通+纯净）")
 
     def yt(i, cc):
         p = i["platform"]
@@ -2990,6 +3074,9 @@ def build_purpose_pools(groups: dict) -> dict:
     # 本地严选全自动流程按 server+port+proto（链式转换后不变）或 name 匹配回
     # 链式订阅条目，再按 exit_ip 查 ping0，省掉本地测出口一步。
     # exit_ip 为空表示 GH 测活时 echo 没测出，不淘汰节点，本地补测或记未测出。
+    # v3.14：每条另带 platform 判定（_platform_export，旧字段一字不动）；
+    # strict_all 复用现有探针结果不新增请求，private 非家宽在平台阶段
+    # 已同池实测、家宽/不确定为 checked=False + 全 unknown。
     _exits = []
     for _pool, _lst in (("strict_all", strict_all),
                         ("private_direct_strict", pools.get("private_direct_strict", []))):
@@ -3009,6 +3096,7 @@ def build_purpose_pools(groups: dict) -> dict:
                 "exit_country": _i.get("exit_country") or "",
                 "risk": _i.get("risk"),
                 "down_mbps": _i.get("down_mbps"),
+                "platform": _platform_export(_i),
             })
     write_text(os.path.join(OUTPUT_DIR, "strict_exits.json"),
                json.dumps({"updated": datetime.now(timezone.utc).strftime("%Y-%m-%d %H:%M:%S UTC"),
@@ -3016,7 +3104,8 @@ def build_purpose_pools(groups: dict) -> dict:
                            "with_exit": sum(1 for _e in _exits if _e["exit_ip"]),
                            "nodes": _exits}, indent=1, ensure_ascii=False))
     print(f"[*] strict_exits.json: {len(_exits)} 条, "
-          f"有出口 {sum(1 for _e in _exits if _e['exit_ip'])} 条")
+          f"有出口 {sum(1 for _e in _exits if _e['exit_ip'])} 条, "
+          f"平台已查 {sum(1 for _e in _exits if _e['platform']['checked'])} 条")
     report = []
     for i in items:
         if not i.get("platform"):
